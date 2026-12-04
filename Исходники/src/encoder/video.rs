@@ -4,6 +4,9 @@
 //! MFTs, so one code path covers every vendor. Input is NV12 D3D11 surfaces (zero-copy).
 
 use std::ffi::c_void;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
 
 use windows::core::{Interface, GUID, PWSTR, VARIANT};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT};
@@ -129,7 +132,8 @@ pub struct VideoEncoder {
     out_size: u32,
     need_input: u32,
     allocator: IMFVideoSampleAllocatorEx,
-    _manager: IMFDXGIDeviceManager,
+    manager: IMFDXGIDeviceManager,
+    activate: IMFActivate,
     frame_dur: i64,
     pub name: String,
     #[allow(dead_code)]
@@ -144,6 +148,7 @@ unsafe fn set_api(api: &ICodecAPI, key: &GUID, v: VARIANT, what: &str) {
 
 impl VideoEncoder {
     pub fn new(gpu: &Gpu, s: &VideoSettings) -> windows::core::Result<Self> {
+        release_retired();
         unsafe {
             let mut last_err = windows::core::Error::from(MF_E_TOPO_CODEC_NOT_FOUND);
             for (activate, hw) in candidates(s.codec, gpu.luid) {
@@ -286,7 +291,8 @@ impl VideoEncoder {
             out_size: info.cbSize.max(s.width * s.height * 2),
             need_input: if is_async { 0 } else { u32::MAX },
             allocator,
-            _manager: manager,
+            manager,
+            activate: activate.clone(),
             frame_dur: crate::util::HNS / s.fps.max(1) as i64,
             name,
             hardware,
@@ -460,10 +466,67 @@ impl VideoEncoder {
     }
 }
 
+/// A closed encoder that is not released yet. Hardware MFTs (seen with NVIDIA's) still have work
+/// items on the Media Foundation queues right after the shutdown; releasing the object at once
+/// destroys the locks those items enter, and the whole program dies with an access violation.
+struct Retired {
+    _mft: IMFTransform,
+    _activate: IMFActivate,
+    _manager: IMFDXGIDeviceManager,
+}
+
+// Media Foundation objects are free-threaded (the video thread lives in the MTA).
+unsafe impl Send for Retired {}
+
+static RETIRED: Mutex<Vec<(Instant, Retired)>> = Mutex::new(Vec::new());
+
+/// How long a closed encoder stays alive before it may be released.
+const RETIRE_FOR: Duration = Duration::from_secs(10);
+
+/// Releases the encoders that have been closed for long enough (called when a new one opens).
+pub fn release_retired() {
+    let old: Vec<_> = {
+        let mut list = RETIRED.lock();
+        let (keep, old) = std::mem::take(&mut *list).into_iter().partition(|(at, _)| at.elapsed() < RETIRE_FOR);
+        *list = keep;
+        old
+    };
+    drop(old);
+}
+
+impl VideoEncoder {
+    /// Lets an asynchronous encoder finish the frames it holds, so nothing is left in flight.
+    unsafe fn drain(&mut self) {
+        let Some(events) = self.events.clone() else { return };
+        if self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0).is_err() {
+            return;
+        }
+        let mut discard = Vec::new();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(500) {
+            match events.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                Ok(ev) => match ev.GetType() {
+                    Ok(t) if t == METransformDrainComplete.0 as u32 => return,
+                    Ok(t) if t == METransformHaveOutput.0 as u32 => {
+                        let _ = self.pull_output(&mut discard);
+                        discard.clear();
+                    }
+                    _ => {}
+                },
+                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => std::thread::sleep(Duration::from_millis(2)),
+                Err(_) => return,
+            }
+        }
+        log::warn!("encoder did not finish draining");
+    }
+}
+
 impl Drop for VideoEncoder {
     fn drop(&mut self) {
         unsafe {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            self.drain();
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
             if let Some(ev) = &self.events {
@@ -471,7 +534,12 @@ impl Drop for VideoEncoder {
                     let _ = s.Shutdown();
                 }
             }
+            let _ = self.activate.ShutdownObject();
             let _ = self.allocator.UninitializeSampleAllocator();
         }
+        RETIRED.lock().push((
+            Instant::now(),
+            Retired { _mft: self.mft.clone(), _activate: self.activate.clone(), _manager: self.manager.clone() },
+        ));
     }
 }

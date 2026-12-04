@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use windows::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
+use windows::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, RtlLookupFunctionEntry, RtlVirtualUnwind, CONTEXT, EXCEPTION_POINTERS, UNW_FLAG_NHANDLER};
 
 static LOGGED: AtomicU32 = AtomicU32::new(0);
 
@@ -71,7 +71,31 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         frames.join(" ")
     );
     log::logger().flush();
+    // The call chain with module names: a fault on a driver or system thread has nothing of
+    // ours on the stack, and this shows whose thread it is.
+    log::error!("CRASH calls: {}", unwind(ctx).join(" < "));
+    log::logger().flush();
     CONTINUE_SEARCH
+}
+
+unsafe fn unwind(start: &CONTEXT) -> Vec<String> {
+    let mut c = *start;
+    let mut out = Vec::new();
+    while c.Rip != 0 && out.len() < 40 {
+        out.push(module_of(c.Rip as usize));
+        let mut base = 0usize;
+        let f = RtlLookupFunctionEntry(c.Rip as usize as _, &mut base as *mut usize as *mut _, None);
+        if f.is_null() {
+            // A leaf function: the return address is on the top of the stack.
+            c.Rip = std::ptr::read_volatile(c.Rsp as usize as *const u64);
+            c.Rsp += 8;
+        } else {
+            let mut data = std::ptr::null_mut();
+            let mut frame = 0u64;
+            let _ = RtlVirtualUnwind(UNW_FLAG_NHANDLER, base as _, c.Rip as _, f, &mut c, &mut data, &mut frame as *mut u64 as *mut _, None);
+        }
+    }
+    out
 }
 
 pub fn install() {

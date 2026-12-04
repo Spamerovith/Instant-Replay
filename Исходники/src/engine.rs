@@ -242,6 +242,7 @@ impl Engine {
     }
 
     fn watchdog(&mut self) {
+        crate::encoder::video::release_retired();
         let failed = self.pipeline.as_ref().map(|p| p.video_failed()).unwrap_or(false);
         if failed {
             log::warn!("video thread stopped, restarting pipeline");

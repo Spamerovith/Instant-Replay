@@ -402,6 +402,29 @@ fn selftest(dir: String, codec: Option<String>) {
         cfg.profiles.push(p);
     }
     let notifier: engine::Notifier = Arc::new(|n: Notice| log::info!("NOTICE {:?}: {} | {}", n.kind, n.title, n.detail));
+    // `--restarts N`: rebuild the capture pipeline N times, as a game profile switch does.
+    if let Some(i) = args.iter().position(|a| a == "--restarts") {
+        let n: u32 = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(20);
+        cfg.fps = 60;
+        let e = engine::start(cfg.clone(), notifier);
+        for k in 0..n {
+            std::thread::sleep(Duration::from_millis(1500));
+            let mut c = cfg.clone();
+            if k % 2 == 0 {
+                c.fps = 120;
+                c.resolution = config::Resolution::P720;
+            }
+            log::info!("RESTART {}/{n}", k + 1);
+            e.send(Command::ApplyConfig(Box::new(c)));
+        }
+        std::thread::sleep(Duration::from_secs(3));
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        e.send(Command::Shutdown(tx));
+        let _ = rx.recv_timeout(Duration::from_secs(10));
+        log::info!("RESTARTS DONE");
+        log::logger().flush();
+        return;
+    }
     let e = engine::start(cfg, notifier);
     std::thread::sleep(Duration::from_secs(8));
     e.send(Command::SaveLast);
