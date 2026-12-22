@@ -13,15 +13,16 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::Target;
 use crate::config::CaptureSource;
 use crate::util::from_wide;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct MonitorInfo {
     pub device: String,
     #[allow(dead_code)]
     pub name: String,
+    pub x: i32,
+    pub y: i32,
     pub width: i32,
     pub height: i32,
     pub primary: bool,
@@ -54,6 +55,8 @@ pub fn monitors() -> Vec<MonitorInfo> {
             list.push(MonitorInfo {
                 device,
                 name: friendly,
+                x: r.left,
+                y: r.top,
                 width: r.right - r.left,
                 height: r.bottom - r.top,
                 primary,
@@ -142,27 +145,13 @@ pub fn windows() -> Vec<WindowInfo> {
     out
 }
 
-/// Resolves a configured source into a live capture target.
-pub fn resolve(src: &CaptureSource) -> Option<(Target, String)> {
+/// Name of a source for clip files: the captured program, or `Desktop` for a monitor.
+pub fn label(src: &CaptureSource) -> String {
     match src {
-        CaptureSource::Monitor { device } => {
-            let mons = monitors();
-            let m = mons
-                .iter()
-                .find(|m| !device.is_empty() && &m.device == device)
-                .or_else(|| mons.iter().find(|m| m.primary))
-                .or_else(|| mons.first())?;
-            Some((Target::Monitor(HMONITOR(m.handle as _)), "Desktop".to_string()))
-        }
+        CaptureSource::Monitor { .. } => "Desktop".to_string(),
         CaptureSource::Window { title, exe } => {
-            let wins = windows();
-            let w = wins
-                .iter()
-                .find(|w| w.exe.eq_ignore_ascii_case(exe) && &w.title == title)
-                .or_else(|| wins.iter().find(|w| !exe.is_empty() && w.exe.eq_ignore_ascii_case(exe)))
-                .or_else(|| wins.iter().find(|w| &w.title == title))?;
-            let label = exe.trim_end_matches(".exe").trim_end_matches(".EXE").to_string();
-            Some((Target::Window(HWND(w.hwnd as _)), if label.is_empty() { w.title.clone() } else { label }))
+            let name = exe.trim_end_matches(".exe").trim_end_matches(".EXE");
+            if name.is_empty() { title.clone() } else { name.to_string() }
         }
     }
 }

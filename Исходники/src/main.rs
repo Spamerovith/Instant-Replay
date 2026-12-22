@@ -436,7 +436,15 @@ fn selftest(dir: String, codec: Option<String>) {
     e.send(Command::SaveReplay);
     std::thread::sleep(Duration::from_secs(2));
     e.send(Command::ToggleRecording);
-    std::thread::sleep(Duration::from_secs(6));
+    // `--kill-capture`: the capture session dies silently 2 s into the recording.
+    if std::env::args().any(|a| a == "--kill-capture") {
+        std::thread::sleep(Duration::from_secs(2));
+        log::info!("KILL CAPTURE");
+        capture::watch::KILL_FOR_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    // `--record N`: length of the test recording, seconds.
+    let secs = args.iter().position(|a| a == "--record").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(6);
+    std::thread::sleep(Duration::from_secs(secs));
     e.send(Command::ToggleRecording);
     std::thread::sleep(Duration::from_secs(2));
     {

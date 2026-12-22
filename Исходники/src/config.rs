@@ -103,6 +103,9 @@ pub struct Config {
     pub replay_seconds: u32,
 
     pub source: CaptureSource,
+    /// While a game profile is in force: the general source, recorded when the game is minimized.
+    #[serde(skip)]
+    pub away_source: Option<CaptureSource>,
     pub capture_cursor: bool,
 
     pub codec: Codec,
@@ -187,6 +190,7 @@ impl Default for Config {
             replay_enabled: true,
             replay_seconds: 120,
             source: CaptureSource::Monitor { device: String::new() },
+            away_source: None,
             capture_cursor: true,
             codec: Codec::H264,
             rate_control: RateControl::Vbr,
@@ -285,6 +289,7 @@ impl Config {
     pub fn pipeline_key(&self) -> PipelineKey {
         PipelineKey {
             source: self.source.clone(),
+            away_source: self.away_source.clone(),
             capture_cursor: self.capture_cursor,
             codec: self.codec,
             rate_control: self.rate_control,
@@ -307,6 +312,7 @@ impl Config {
 #[derive(Clone, PartialEq, Debug)]
 pub struct PipelineKey {
     pub source: CaptureSource,
+    pub away_source: Option<CaptureSource>,
     pub capture_cursor: bool,
     pub codec: Codec,
     pub rate_control: RateControl,
@@ -429,6 +435,7 @@ impl Config {
     pub fn with_profile(&self, p: &GameProfile) -> Config {
         let mut c = self.clone();
         c.source = CaptureSource::Window { title: String::new(), exe: p.exe.clone() };
+        c.away_source = Some(self.source.clone());
         c.fps = p.fps;
         c.resolution = p.resolution;
         c.bitrate_quality = p.quality;
@@ -493,6 +500,7 @@ mod profile_tests {
         assert_eq!(c.source, CaptureSource::Window { title: String::new(), exe: "game.exe".into() });
         assert_eq!((c.fps, c.resolution, c.bitrate_quality, c.replay_seconds), (144, Resolution::P1440, BitrateQuality::High, 300));
         assert_eq!(c.output_dir, base.output_dir);
+        assert_eq!(c.away_source, Some(base.source.clone()));
         assert_eq!(base.fps, 60);
     }
 

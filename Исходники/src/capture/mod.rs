@@ -1,6 +1,7 @@
 //! Screen / window capture via Windows.Graphics.Capture (zero-copy D3D11 textures).
 
 pub mod sources;
+pub mod watch;
 
 use windows::core::{factory, Interface, Result};
 use windows::Foundation::TypedEventHandler;
@@ -73,6 +74,11 @@ impl Capture {
         }
         session.StartCapture()?;
         Ok(Capture { _item: item, pool, session, winrt_device, pool_size: size, closed })
+    }
+
+    /// Stops the delivery of frames without any sign of it (self-test of the recovery).
+    pub fn kill(&self) {
+        let _ = self.session.Close();
     }
 
     /// Drains the frame pool and copies the newest frame into `dst` (recreated when the

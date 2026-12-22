@@ -15,7 +15,7 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 
 use crate::audio::{self, AudioConfig, AudioOut};
-use crate::capture::{self, sources, Capture};
+use crate::capture::{self, sources, watch::Feed};
 use crate::config::{Codec, Config, PipelineKey, RateControl};
 use crate::encoder::video::{EncodedFrame, EncoderOption, VideoEncoder, VideoSettings};
 use crate::gpu::{self, Converter, Gpu};
@@ -136,12 +136,17 @@ struct Engine {
     pipeline: Option<Pipeline>,
     recording: bool,
     retry_at: Option<Instant>,
+    /// Hang detection: the last seen video thread counter, checks without progress, last check.
+    beat: (u64, u32, Instant),
 }
+
+/// Video thread checks (250 ms each) without progress after which it counts as hung.
+const HUNG_CHECKS: u32 = 40;
 
 impl Engine {
     fn new(config: Config, status: SharedStatus, notify: Notifier) -> Self {
         let base = config.clone();
-        Engine { config, base, active_exe: None, profile_check: Instant::now() - Duration::from_secs(10), game_seen: Default::default(), active_lost: None, status, notify, pipeline: None, recording: false, retry_at: None }
+        Engine { config, base, active_exe: None, profile_check: Instant::now() - Duration::from_secs(10), game_seen: Default::default(), active_lost: None, status, notify, pipeline: None, recording: false, retry_at: None, beat: (0, 0, Instant::now()) }
     }
 
     fn run(mut self, rx: Receiver<Command>) {
@@ -243,7 +248,14 @@ impl Engine {
 
     fn watchdog(&mut self) {
         crate::encoder::video::release_retired();
-        let failed = self.pipeline.as_ref().map(|p| p.video_failed()).unwrap_or(false);
+        let hung = self.video_hung();
+        if hung {
+            log::error!("video thread hangs, restarting pipeline");
+            if let Some(p) = &mut self.pipeline {
+                p.abandon_video();
+            }
+        }
+        let failed = hung || self.pipeline.as_ref().map(|p| p.video_failed()).unwrap_or(false);
         if failed {
             log::warn!("video thread stopped, restarting pipeline");
             let err = self.pipeline.as_ref().and_then(|p| p.error.lock().clone());
@@ -274,6 +286,24 @@ impl Engine {
             self.sync_pipeline();
         }
         self.status.write().pending_restart = pending && self.recording;
+    }
+
+    /// The video thread is stuck inside a driver or system call. Checks are counted, not wall time,
+    /// so that waking up from sleep does not look like a hang.
+    fn video_hung(&mut self) -> bool {
+        let Some(p) = &self.pipeline else { return false };
+        let n = p.beat.load(Ordering::Relaxed);
+        if n != self.beat.0 {
+            self.beat = (n, 0, Instant::now());
+        } else if self.beat.2.elapsed() >= Duration::from_millis(240) {
+            self.beat.1 += 1;
+            self.beat.2 = Instant::now();
+        }
+        if self.beat.1 < HUNG_CHECKS {
+            return false;
+        }
+        self.beat.1 = 0;
+        true
     }
 
     fn apply_config(&mut self, c: Config) {
@@ -369,10 +399,11 @@ impl Engine {
     fn screenshot(&self, delay_ms: u64) {
         let path = self.output_path_ext("Screenshot", "png");
         let source = self.config.source.clone();
+        let away = self.config.away_source.clone();
         let notify = self.notify.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(delay_ms));
-            match crate::screenshot::take(&source, &path) {
+            match crate::screenshot::take(&source, away.as_ref(), &path) {
                 Ok((w, h)) => {
                     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                     notify(Notice {
@@ -496,6 +527,8 @@ struct Pipeline {
     audio: Option<JoinHandle<()>>,
     sink: Option<JoinHandle<()>>,
     video_done: Arc<AtomicBool>,
+    /// Grows with every pass of the video thread.
+    beat: Arc<AtomicU64>,
     error: Arc<Mutex<Option<String>>>,
 }
 
@@ -506,15 +539,6 @@ struct VideoStarted {
 
 impl Pipeline {
     fn start(cfg: &Config, status: SharedStatus, notify: Notifier) -> Result<Pipeline, String> {
-        let (target_label, _) = match sources::resolve(&cfg.source) {
-            Some((_, l)) => (l, ()),
-            None => {
-                return Err(match cfg.source {
-                    crate::config::CaptureSource::Window { .. } => tr!("Окно для захвата не найдено", "Capture window not found", "Вікно для захоплення не знайдено").into(),
-                    _ => tr!("Монитор не найден", "Monitor not found", "Монітор не знайдено").into(),
-                })
-            }
-        };
         if !capture::is_capture_supported() {
             return Err(tr!("Windows Graphics Capture недоступен в этой системе", "Windows Graphics Capture is not available on this system", "Windows Graphics Capture недоступний у цій системі").into());
         }
@@ -524,6 +548,7 @@ impl Pipeline {
         let video_done = Arc::new(AtomicBool::new(false));
         let error = Arc::new(Mutex::new(None));
         let dropped = Arc::new(AtomicU64::new(0));
+        let beat = Arc::new(AtomicU64::new(0));
         let volumes = Arc::new(Mutex::new((
             if cfg.system_audio { cfg.system_volume } else { 0.0 },
             if cfg.mic_enabled { cfg.mic_volume } else { 0.0 },
@@ -552,11 +577,12 @@ impl Pipeline {
             let video_done = video_done.clone();
             let error = error.clone();
             let dropped = dropped.clone();
+            let beat = beat.clone();
             let status = status.clone();
             std::thread::Builder::new()
                 .name("video".into())
                 .spawn(move || {
-                    let r = video_thread(&cfg, t0, &stop, &force_key, &sink_tx, &started_tx, &dropped, &status);
+                    let r = video_thread(&cfg, t0, &stop, &force_key, &sink_tx, &started_tx, &dropped, &beat, &status);
                     if let Err(e) = r {
                         log::error!("video thread: {e}");
                         let _ = started_tx.try_send(Err(e.clone()));
@@ -615,7 +641,7 @@ impl Pipeline {
 
         Ok(Pipeline {
             key: cfg.pipeline_key(),
-            label: target_label,
+            label: sources::label(&cfg.source),
             stop,
             force_key,
             volumes,
@@ -624,12 +650,20 @@ impl Pipeline {
             audio,
             sink: Some(sink),
             video_done,
+            beat,
             error,
         })
     }
 
     fn video_failed(&self) -> bool {
         self.video_done.load(Ordering::SeqCst) && !self.stop.load(Ordering::SeqCst)
+    }
+
+    /// Leaves a hung video thread behind (it ends by itself if the call ever returns): waiting for
+    /// it would hang the whole program.
+    fn abandon_video(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        drop(self.video.take());
     }
 
     fn stop(mut self) {
@@ -709,6 +743,7 @@ fn video_thread(
     sink: &Sender<SinkMsg>,
     started: &Sender<Result<VideoStarted, String>>,
     dropped: &AtomicU64,
+    beat: &AtomicU64,
     status: &SharedStatus,
 ) -> Result<(), String> {
     unsafe {
@@ -716,12 +751,10 @@ fn video_thread(
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
     let gpu = Gpu::new().map_err(|e| trf!(["Не удалось создать D3D11-устройство: {e}", "Could not create a D3D11 device: {e}", "Не вдалося створити D3D11-пристрій: {e}"]))?;
-    let (target, _label) = sources::resolve(&cfg.source).ok_or(tr!("Источник захвата не найден", "Capture source not found", "Джерело захоплення не знайдено"))?;
-    let mut cap = Capture::new(&gpu.device, &target, cfg.capture_cursor)
-        .map_err(|e| trf!(["Не удалось начать захват: {e}", "Could not start capture: {e}", "Не вдалося почати захоплення: {e}"]))?;
+    let mut feed = Feed::start(&gpu, &cfg.source, cfg.away_source.as_ref(), cfg.capture_cursor)?;
 
     // Size of the source at start determines the (fixed) encode size.
-    let src_size = initial_source_size(&target);
+    let src_size = feed.target().map_or((1920, 1080), |t| initial_source_size(&t));
     let out = gpu::output_size(src_size.0, src_size.1, cfg.resolution.height());
 
     let mut codec = cfg.codec;
@@ -779,9 +812,12 @@ fn video_thread(
     let period = HNS / cfg.fps.max(1) as i64;
     let mut n = (now_hns() - t0) / period + 1;
     let mut last_status = Instant::now();
-    let mut consecutive_errors = 0u32;
+    let mut convert_errors = 0u32;
+    // Passes since the encoder gave a frame: a stuck encoder would mean sound without a picture.
+    let mut silent_passes = 0u32;
 
     while !stop.load(Ordering::Relaxed) {
+        beat.fetch_add(1, Ordering::Relaxed);
         let due = t0 + n * period;
         let now = now_hns();
         if due > now {
@@ -797,21 +833,9 @@ fn video_thread(
             continue;
         }
 
-        match cap.poll(&gpu.context, &gpu.device, &mut src_tex) {
-            Ok(Some(_)) => {
-                if !have_real_frame {
-                    have_real_frame = true;
-                    conv.forget_input();
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                consecutive_errors += 1;
-                log::warn!("capture poll: {e}");
-                if consecutive_errors > 100 {
-                    return Err(trf!(["Захват прерван: {e}", "Capture interrupted: {e}", "Захоплення перервано: {e}"]));
-                }
-            }
+        if feed.poll(&gpu, &mut src_tex) && !have_real_frame {
+            have_real_frame = true;
+            conv.forget_input();
         }
 
         enc.poll(&mut outs).map_err(|e| trf!(["Ошибка кодера: {e}", "Encoder error: {e}", "Помилка кодера: {e}"]))?;
@@ -822,12 +846,21 @@ fn video_thread(
             match enc.alloc_surface() {
                 Ok(Some((sample, tex, sub))) => {
                     if let Some(src) = &src_tex {
-                        if let Err(e) = conv.convert(src, &tex, sub) {
-                            log::warn!("convert: {e}");
+                        match conv.convert(src, &tex, sub) {
+                            Ok(()) => convert_errors = 0,
+                            Err(e) => {
+                                convert_errors += 1;
+                                if convert_errors == 1 {
+                                    log::warn!("convert: {e}");
+                                }
+                                // A lost video device never recovers by itself: rebuild everything.
+                                if convert_errors > 60 || unsafe { gpu.device.GetDeviceRemovedReason() }.is_err() {
+                                    return Err(trf!(["Захват прерван: {e}", "Capture interrupted: {e}", "Захоплення перервано: {e}"]));
+                                }
+                            }
                         }
                     }
                     enc.encode(&sample, due - t0, &mut outs).map_err(|e| trf!(["Ошибка кодера: {e}", "Encoder error: {e}", "Помилка кодера: {e}"]))?;
-                    consecutive_errors = 0;
                 }
                 Ok(None) => {
                     dropped.fetch_add(1, Ordering::Relaxed);
@@ -836,6 +869,12 @@ fn video_thread(
             }
         } else {
             dropped.fetch_add(1, Ordering::Relaxed);
+        }
+
+        silent_passes = if outs.is_empty() { silent_passes + 1 } else { 0 };
+        if silent_passes > cfg.fps.max(1) * 5 {
+            let e = "timeout";
+            return Err(trf!(["Ошибка кодера: {e}", "Encoder error: {e}", "Помилка кодера: {e}"]));
         }
 
         for f in outs.drain(..) {
@@ -865,19 +904,30 @@ fn video_thread(
             last_status = Instant::now();
             let mut s = status.write();
             s.dropped_frames = dropped.load(Ordering::Relaxed);
-            s.source_closed = cap.closed.load(Ordering::Relaxed);
+            s.source_closed = feed.closed();
         }
         n += 1;
     }
     drop(enc);
-    drop(cap);
+    drop(feed);
     unsafe { RoUninitialize() };
     Ok(())
 }
 
 fn initial_source_size(target: &capture::Target) -> (u32, u32) {
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTOPRIMARY};
+    use windows::Win32::UI::WindowsAndMessaging::IsIconic;
     use windows::Graphics::Capture::GraphicsCaptureItem;
     use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+    // A minimized window reports the size of its title bar: use its monitor instead.
+    let on_monitor;
+    let target = match target {
+        capture::Target::Window(h) if unsafe { IsIconic(*h).as_bool() } => {
+            on_monitor = capture::Target::Monitor(unsafe { MonitorFromWindow(*h, MONITOR_DEFAULTTOPRIMARY) });
+            &on_monitor
+        }
+        t => t,
+    };
     unsafe {
         let Ok(interop) = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>() else {
             return (1920, 1080);

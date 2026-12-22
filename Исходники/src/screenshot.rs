@@ -8,17 +8,17 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
-use crate::capture::{sources, Capture};
+use crate::capture::{watch, Capture};
 use crate::config::CaptureSource;
 use crate::gpu::Gpu;
 
 /// Grabs the source and writes `path`. Returns the picture size.
-pub fn take(source: &CaptureSource, path: &Path) -> Result<(u32, u32), String> {
+pub fn take(source: &CaptureSource, away: Option<&CaptureSource>, path: &Path) -> Result<(u32, u32), String> {
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
     }
     let gpu = Gpu::new().map_err(|e| e.to_string())?;
-    let (target, _) = sources::resolve(source).ok_or(tr!("Источник захвата не найден", "Capture source not found", "Джерело захоплення не знайдено"))?;
+    let target = watch::pick_now(source, away).map(watch::Key::target).ok_or(tr!("Источник захвата не найден", "Capture source not found", "Джерело захоплення не знайдено"))?;
     let mut cap = Capture::new(&gpu.device, &target, false).map_err(|e| e.to_string())?;
     let mut tex: Option<ID3D11Texture2D> = None;
     let started = Instant::now();
