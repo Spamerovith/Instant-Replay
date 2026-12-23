@@ -145,6 +145,32 @@ pub fn windows() -> Vec<WindowInfo> {
     out
 }
 
+/// Windows of one program, remembered to tell a closed game from a hidden one: `windows()` leaves
+/// out windows that are hidden or on another virtual desktop, but they still exist.
+#[derive(Default)]
+pub struct OpenWindows(Vec<(isize, u32)>);
+
+impl OpenWindows {
+    /// `true` while the program has a listed window or one of the remembered ones still exists.
+    pub fn still_open(&mut self, listed: &[WindowInfo], exe: &str) -> bool {
+        let now: Vec<_> = listed.iter().filter(|w| w.exe.eq_ignore_ascii_case(exe)).map(|w| (w.hwnd, window_pid(w.hwnd))).collect();
+        if now.is_empty() {
+            // The process id is compared too: Windows reuses window handles.
+            self.0.retain(|&(h, pid)| pid != 0 && window_pid(h) == pid);
+        } else {
+            self.0 = now;
+        }
+        !self.0.is_empty()
+    }
+}
+
+/// Process of a window, 0 when the window does not exist.
+fn window_pid(hwnd: isize) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(HWND(hwnd as _), Some(&mut pid)) };
+    pid
+}
+
 /// Name of a source for clip files: the captured program, or `Desktop` for a monitor.
 pub fn label(src: &CaptureSource) -> String {
     match src {
@@ -244,5 +270,18 @@ mod program_tests {
         assert_eq!(program_name("cs2.EXE").as_deref(), Some("cs2"));
         assert_eq!(program_name("Explorer.EXE"), None);
         assert_eq!(program_name(""), None);
+    }
+
+    #[test]
+    fn hidden_window_is_open_until_it_is_destroyed() {
+        use windows::core::w;
+        let h = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("game"), WS_POPUP, 0, 0, 10, 10, None, None, None, None) }.unwrap();
+        let listed = [WindowInfo { hwnd: h.0 as isize, title: "game".into(), exe: "Game.exe".into() }];
+        let mut open = OpenWindows::default();
+        assert!(!open.still_open(&[], "game.exe"), "never seen");
+        assert!(open.still_open(&listed, "game.exe"));
+        assert!(open.still_open(&[], "game.exe"), "hidden, not closed");
+        unsafe { DestroyWindow(h) }.unwrap();
+        assert!(!open.still_open(&[], "game.exe"), "closed");
     }
 }

@@ -131,6 +131,8 @@ struct Engine {
     game_seen: std::collections::HashMap<String, Instant>,
     /// The active game's window went missing at this moment (loading screens, mode switches).
     active_lost: Option<Instant>,
+    /// Windows of the active game: minimized or hidden is not closed.
+    active_windows: sources::OpenWindows,
     status: SharedStatus,
     notify: Notifier,
     pipeline: Option<Pipeline>,
@@ -146,7 +148,7 @@ const HUNG_CHECKS: u32 = 40;
 impl Engine {
     fn new(config: Config, status: SharedStatus, notify: Notifier) -> Self {
         let base = config.clone();
-        Engine { config, base, active_exe: None, profile_check: Instant::now() - Duration::from_secs(10), game_seen: Default::default(), active_lost: None, status, notify, pipeline: None, recording: false, retry_at: None, beat: (0, 0, Instant::now()) }
+        Engine { config, base, active_exe: None, profile_check: Instant::now() - Duration::from_secs(10), game_seen: Default::default(), active_lost: None, active_windows: Default::default(), status, notify, pipeline: None, recording: false, retry_at: None, beat: (0, 0, Instant::now()) }
     }
 
     fn run(mut self, rx: Receiver<Command>) {
@@ -344,7 +346,8 @@ impl Engine {
         self.watchdog();
     }
 
-    /// Switches to a game profile while its game has a window and back when it is gone. Never
+    /// Switches to a game profile when its game opens and back when it is closed (not minimized,
+    /// hidden or left on another virtual desktop: then its windows still exist). Never
     /// during a recording: the capture source must not change under it.
     fn check_profile(&mut self) {
         if self.recording || self.profile_check.elapsed() < Duration::from_secs(2) {
@@ -354,7 +357,8 @@ impl Engine {
             return;
         }
         self.profile_check = Instant::now();
-        let exes: Vec<String> = sources::windows().into_iter().map(|w| w.exe).collect();
+        let windows = sources::windows();
+        let exes: Vec<&str> = windows.iter().map(|w| w.exe.as_str()).collect();
         let now = Instant::now();
         // Remember when each profiled game showed up; forget the ones that are gone.
         for p in &self.base.profiles {
@@ -367,7 +371,7 @@ impl Engine {
         }
         // The active game keeps the profile while it runs (and for a short while after its
         // window disappears), even when another profiled game is started.
-        let active_running = self.active_exe.as_ref().map_or(false, |a| exes.iter().any(|e| e.eq_ignore_ascii_case(a)));
+        let active_running = self.active_exe.as_ref().map_or(false, |a| self.active_windows.still_open(&windows, a));
         self.active_lost = if active_running || self.active_exe.is_none() { None } else { self.active_lost.or(Some(now)) };
         let in_grace = self.active_lost.map_or(false, |t| t.elapsed() < Duration::from_secs(4));
         let want = if active_running || in_grace {
@@ -379,6 +383,10 @@ impl Engine {
             return;
         }
         self.active_exe = want;
+        self.active_windows = Default::default();
+        if let Some(a) = &self.active_exe {
+            self.active_windows.still_open(&windows, a); // remember them from the start
+        }
         self.use_effective_config();
         log::info!("profile: {:?}, buffer {} s", self.active_exe, self.config.replay_seconds);
         if let Some(name) = self.status.read().active_profile.clone() {
